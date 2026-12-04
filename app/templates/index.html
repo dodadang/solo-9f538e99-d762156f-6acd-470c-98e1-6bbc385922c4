@@ -95,12 +95,22 @@ async function submitJob() {
   setMsg(resp.ok ? `已提交 ${data.id}：${data.state}` : "提交失败：" + data.error, resp.ok);
   if (resp.ok) { $("row").value = ""; refresh(); }
 }
-async function resume(id) {
+async function resume(id, btn) {
+  if (btn) { btn.disabled = true; btn.textContent = "继续中…"; }
   setMsg(`继续 ${id} …`, true);
-  const resp = await fetch(`/api/jobs/${id}/resume`, {method: "POST"});
-  const data = await resp.json();
-  setMsg(resp.ok ? `${id} 完成，工作区已释放` : "继续失败：" + data.error, resp.ok);
-  refresh();
+  try {
+    const resp = await fetch(`/api/jobs/${id}/resume`, {method: "POST"});
+    const data = await resp.json();
+    if (resp.ok) {
+      setMsg(`${id} 完成，工作区已释放（重试只会返回同一份分数）`, true);
+    } else if (resp.status === 409) {
+      setMsg(`${id} 忙：${data.error}`, false);
+    } else {
+      setMsg("继续失败：" + data.error, false);
+    }
+  } finally {
+    refresh();
+  }
 }
 async function clearHistory() { await fetch("/api/clear", {method:"POST"}); refresh(); }
 
@@ -126,7 +136,7 @@ function render(data) {
       <td>${j.required_bytes} / ${j.held_bytes} / ${j.idle_bytes}</td>
       <td>${j.allocations}</td>
       <td class="scores">${fmtScores(j.scores)}</td>
-      <td>${(j.state==="ready"||j.state==="queued") ? `<button onclick="resume('${j.id}')">继续</button>` : ""}</td>
+      <td>${(j.state==="ready"||j.state==="queued") ? `<button onclick="resume('${j.id}', this)" ${j.resume_requested ? "disabled" : ""}>${j.resume_requested ? "继续中…" : "继续"}</button>` : ""}</td>
     </tr>`).join("") || `<tr><td colspan="8" style="color:#57606a">暂无单据</td></tr>`;
 }
 async function refresh() {

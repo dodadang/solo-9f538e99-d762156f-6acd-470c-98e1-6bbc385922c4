@@ -25,6 +25,16 @@
 ------
 QUEUED（等区）→ READY（已拿区，可暂停）→ RUNNING（推理中）→ DONE
 另含终态 REJECTED（退回）。已拿到区的单子在 READY 暂停期间持续独占。
+
+并发「继续」语义
+----------------
+* 首次「继续」（含 QUEUED 等区）必须等拿区并算完才回分；
+* 每张单只推理一次：``resume_requested`` 标记在途的继续请求，排队/推理
+  期间的重复请求立即抛 :class:`JobBusyError`（HTTP 409）；
+* DONE 单重试幂等返回同一份原宽分数；区段归还（``_release_locked``）
+  自带幂等防护，同一物理区段不会被重复切给两个单；
+* 占区单释放触发调度时，队首两张都请求过继续的排队单若按原宽能同放
+  进一个空闲区段，则同轮各分一块（``_try_allocate_pair_locked``）。
 """
 
 from __future__ import annotations
@@ -64,6 +74,8 @@ class Job:
     compute_width: Optional[int] = None  # 实算宽度 W（区段全宽，W >= n）
     held_bytes: int = 0            # 独占字节数（含闲置区）
     allocations: int = 0           # 该单累计分配次数
+    resume_requested: bool = False # 是否已收到过「继续」请求（含排队期间）
+    resume_owner: Optional[int] = None  # 在途继续归属线程标识；None 表示无在途
     scores: Optional[list[float]] = None
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
@@ -83,6 +95,7 @@ class Job:
             "held_bytes": self.held_bytes,
             "idle_bytes": self.idle_bytes,
             "allocations": self.allocations,
+            "resume_requested": self.resume_requested,
             "scores": self.scores,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
@@ -91,6 +104,10 @@ class Job:
 
 class WorkspaceFullError(ValueError):
     """单子需求超过工作区总上限，单独也放不下。"""
+
+
+class JobBusyError(RuntimeError):
+    """该单已有一次「继续」在途（排队等区或推理中），重复请求立即被拒。"""
 
 
 class WorkspaceManager:
@@ -139,6 +156,26 @@ class WorkspaceManager:
     # ------------------------------------------------------------------ #
     # 分配 / 释放（调用方须持锁）
     # ------------------------------------------------------------------ #
+    def _assign_region_locked(
+        self, job: Job, idx: int, start: int, compute_width: int
+    ) -> None:
+        """把空闲表第 idx 段从 start 起切 3*compute_width 个元素给 job。"""
+        end = self._free[idx][1]
+        take = 3 * compute_width
+        alloc_end = start + take
+        if alloc_end < end:
+            self._free[idx] = (alloc_end, end)
+        else:
+            self._free.pop(idx)
+        job.region_start, job.region_end = start, alloc_end
+        job.held_bytes = take * _ITEM_BYTES
+        job.compute_width = compute_width
+        job.allocations += 1
+        self.total_allocations += 1
+        # 把灰度行搬进工作区输入缓冲的前 n 列
+        in_buf, _, _ = self._buffers_for(job)
+        in_buf[: job.width] = job.row
+
     def _try_allocate_locked(self, job: Job) -> bool:
         need = 3 * job.width
         for idx, (start, end) in enumerate(self._free):
@@ -147,25 +184,45 @@ class WorkspaceManager:
                 continue
             # 借宽区：容得下额外一列就按 n+1 列独占，余量留空闲池
             compute_width = job.width + 1 if region_len >= need + 3 else job.width
-            take = 3 * compute_width
-            alloc_end = start + take
-            if alloc_end < end:
-                self._free[idx] = (alloc_end, end)
-            else:
-                self._free.pop(idx)
-            job.region_start, job.region_end = start, alloc_end
-            job.held_bytes = take * _ITEM_BYTES
-            job.compute_width = compute_width
-            job.allocations += 1
-            self.total_allocations += 1
-            # 把灰度行搬进工作区输入缓冲的前 n 列
-            in_buf, _, _ = self._buffers_for(job)
-            in_buf[: job.width] = job.row
+            self._assign_region_locked(job, idx, start, compute_width)
+            return True
+        return False
+
+    def _try_allocate_pair_locked(self, first: Job, second: Job) -> bool:
+        """队首两单同轮各分一块（两单都已点过「继续」时启用）。
+
+        仅当按原宽两单能同放进一个空闲区段时成立；先单借宽须给后单
+        留够 3*n2 的空间，借不下就退回精确原宽，其余照原规则分区。
+        """
+        need_first, need_second = 3 * first.width, 3 * second.width
+        for idx, (start, end) in enumerate(self._free):
+            region_len = end - start
+            if region_len < need_first + need_second:
+                continue
+            # 先单：还容得下后单原宽时才借一列，否则精确原宽
+            w_first = (
+                first.width + 1
+                if region_len >= need_first + 3 + need_second
+                else first.width
+            )
+            self._assign_region_locked(first, idx, start, w_first)
+            # 后单紧跟在先单之后，剩余空间按原规则（容得下就借一列）
+            rest_start = start + 3 * w_first
+            rest_len = end - rest_start
+            w_second = (
+                second.width + 1 if rest_len >= need_second + 3 else second.width
+            )
+            # 先单切分后空闲表下标可能变化，重新定位包含 rest_start 的区段
+            new_idx = next(i for i, (s, _) in enumerate(self._free) if s == rest_start)
+            self._assign_region_locked(second, new_idx, rest_start, w_second)
             return True
         return False
 
     def _release_locked(self, job: Job) -> None:
-        assert job.region_start is not None and job.region_end is not None
+        # 幂等防护：区段已归还过就不再重复入空闲池（重复归还会把同一段
+        # 物理区切给两个单，是"排队单算两遍、接手单算错"的根源之一）
+        if job.region_start is None or job.region_end is None:
+            return
         region = (job.region_start, job.region_end)
         self._free.append(region)
         self._free.sort()
@@ -182,7 +239,19 @@ class WorkspaceManager:
         job.held_bytes = 0
 
     def _dispatch_locked(self) -> None:
-        """按提交顺序扫一遍队列，能放的立刻放，不做队头阻塞。"""
+        """按提交顺序扫一遍队列，能放的立刻放，不做队头阻塞。
+
+        额外规则：占区单释放、队首两单都已点过「继续」时，若按原宽
+        两单能同放进一个空闲区段，本轮就给两单各分一块（先单借宽须
+        给后单留够空间）；不满足条件则回退普通 first-fit。
+        """
+        queued = [j for j in self._jobs.values() if j.state == JobState.QUEUED]
+        if len(queued) >= 2:
+            first, second = queued[0], queued[1]
+            if first.resume_requested and second.resume_requested:
+                if self._try_allocate_pair_locked(first, second):
+                    first.state = second.state = JobState.READY
+                    first.updated_at = second.updated_at = time.time()
         for job in self._jobs.values():
             if job.state != JobState.QUEUED:
                 continue
@@ -232,37 +301,72 @@ class WorkspaceManager:
             self._dispatch_locked()
             return job
 
-    def resume(self, job_id: str) -> Job:
-        """继续单子：QUEUED 先等分配，READY 直接推理，DONE 幂等返回。"""
+    def resume(self, job_id: str, pre_compute_delay: float = 0.0) -> Job:
+        """继续单子。
+
+        语义保证
+        --------
+        * QUEUED 单的首次「继续」要等该单拿到区段并算完才回分；
+        * 每张单只推理一次：已有「继续」在途（排队等区或卷积中）时，
+          重复请求立即抛 :class:`JobBusyError`，由调用方提示忙；
+        * DONE 单重试为幂等操作，直接返回同一份原宽分数，不再推理；
+        * 卷积在锁外执行，区段本单独占；异常时回退到 READY 并交还
+          「继续」名额，区段保持独占，可再次继续。
+
+        ``pre_compute_delay`` 仅用于页面演示/自测：卷积开始前睡眠若干秒，
+          便于观察排队分配与"其他单先回分"的时序。
+        """
         with self._cond:
             job = self._jobs.get(job_id)
             if job is None:
                 raise KeyError(job_id)
             if job.state == JobState.DONE:
+                # 幂等：完成后重试返回同一份原宽分数，绝不二次推理
                 return job
             if job.state == JobState.REJECTED:
                 raise WorkspaceFullError("该单已被退回")
-            if job.state == JobState.RUNNING:
-                raise RuntimeError("该单正在推理中")
-            # QUEUED：暂停点之前还要等区，区到手为止
+            # 原子抢占「在途继续」令牌：持锁判断+置位一步完成，
+            # 排队/推理期间的任何重复请求都只能拿到 JobBusyError
+            if job.resume_owner is not None:
+                raise JobBusyError("该单已有一次继续在途，请等待本次推理结果")
+            owner = threading.get_ident()
+            job.resume_owner = owner
+            job.resume_requested = True
+            # QUEUED：暂停点之前还要等区，区到手为止。wait() 会释放锁，
+            # 唤醒后校验令牌仍属于本线程，且只接受 READY→RUNNING 的迁移。
             while job.state == JobState.QUEUED:
                 self._cond.wait()
+            if job.resume_owner != owner or job.state != JobState.READY:
+                raise JobBusyError("该单已有一次继续在途，请等待本次推理结果")
             job.state = JobState.RUNNING
             job.updated_at = time.time()
             in_buf, hid_buf, out_buf = self._buffers_for(job)
             width, compute_width = job.width, job.compute_width
 
         # 推理在锁外跑：区段为本单独占，视图与其他单互不相交
-        scores = model.score_in_workspace(
-            in_buf, hid_buf, out_buf, width
-        )
+        try:
+            if pre_compute_delay > 0:
+                time.sleep(min(pre_compute_delay, 60.0))
+            scores = model.score_in_workspace(
+                in_buf, hid_buf, out_buf, width
+            )
+        except BaseException:
+            with self._cond:
+                if job.state == JobState.RUNNING and job.resume_owner == owner:
+                    job.state = JobState.READY
+                    job.resume_requested = False
+                    job.resume_owner = None
+                    job.updated_at = time.time()
+                    self._cond.notify_all()
+            raise
         assert compute_width is not None and scores.shape == (width,)
 
         with self._cond:
             job.scores = [float(v) for v in scores]
             job.state = JobState.DONE
+            job.resume_owner = None
             job.updated_at = time.time()
-            self._release_locked(job)
+            self._release_locked(job)  # 卷积读写结束，区段只归还这一次
             self._dispatch_locked()  # 唤醒/安置排队单
             self._cond.notify_all()
             return job

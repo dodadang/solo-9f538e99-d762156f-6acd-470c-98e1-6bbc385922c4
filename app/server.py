@@ -15,7 +15,7 @@ import os
 import numpy as np
 from flask import Flask, jsonify, render_template, request
 
-from .workspace import WorkspaceFullError, WorkspaceManager
+from .workspace import JobBusyError, WorkspaceFullError, WorkspaceManager
 
 DEFAULT_WORKSPACE_BYTES = 1200  # 150 个 float64，单行最大宽度 50
 
@@ -74,13 +74,22 @@ def create_app(workspace_bytes: int | None = None) -> Flask:
 
     @app.post("/api/jobs/<job_id>/resume")
     def resume_job(job_id: str):
+        # 演示/自测钩子：卷积开始前延迟若干秒，便于观察排队与回分时序
+        delay = 0.0
+        raw_delay = request.headers.get("X-Compute-Delay", "")
+        if raw_delay:
+            try:
+                delay = max(0.0, float(raw_delay))
+            except ValueError:
+                return jsonify({"error": "X-Compute-Delay 需为非负秒数"}), 400
         try:
-            job = manager.resume(job_id)
+            job = manager.resume(job_id, pre_compute_delay=delay)
         except KeyError:
             return jsonify({"error": "单子不存在"}), 404
         except WorkspaceFullError as exc:
             return jsonify({"error": str(exc)}), 422
-        except RuntimeError as exc:
+        except JobBusyError as exc:
+            # 排队/推理期间的重复继续：立即提示忙（HTTP 409），不重复推理
             return jsonify({"error": str(exc)}), 409
         return jsonify(job.to_dict())
 
