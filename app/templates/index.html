@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>线扫灰度行缺陷推理台</title>
+<style>
+  :root { --bd:#d0d7de; --bg:#f6f8fa; --ok:#1a7f37; --wait:#9a6700; --run:#0969da; --bad:#cf222e; }
+  * { box-sizing: border-box; }
+  body { font-family: "PingFang SC","Microsoft YaHei",system-ui,sans-serif; margin: 0; padding: 24px; color:#1f2328; }
+  h1 { font-size: 20px; margin: 0 0 16px; }
+  .grid { display:grid; grid-template-columns: 380px 1fr; gap:20px; align-items:start; }
+  .card { border:1px solid var(--bd); border-radius:8px; padding:16px; background:#fff; }
+  .card h2 { font-size:15px; margin:0 0 12px; }
+  label { font-size:13px; color:#57606a; display:block; margin-bottom:6px; }
+  input[type=text], textarea { width:100%; padding:8px; border:1px solid var(--bd); border-radius:6px; font:inherit; }
+  textarea { height:90px; resize:vertical; }
+  button { padding:7px 14px; border:1px solid var(--bd); border-radius:6px; background:var(--bg); cursor:pointer; font:inherit; }
+  button.primary { background:var(--run); color:#fff; border-color:var(--run); }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  .row { display:flex; gap:8px; margin-top:10px; flex-wrap:wrap; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { border-bottom:1px solid var(--bd); padding:7px 8px; text-align:left; vertical-align:top; }
+  th { color:#57606a; font-weight:600; background:var(--bg); }
+  .pill { display:inline-block; padding:2px 9px; border-radius:999px; font-size:12px; color:#fff; }
+  .s-ready { background:var(--wait); } .s-queued { background:#8250df; }
+  .s-running { background:var(--run); } .s-done { background:var(--ok); } .s-rejected { background:var(--bad); }
+  .kv { display:grid; grid-template-columns:auto 1fr; gap:4px 14px; font-size:13px; }
+  .kv b { text-align:right; color:#57606a; font-weight:600; }
+  .bar { height:10px; background:#eaeef2; border-radius:5px; overflow:hidden; margin:8px 0 4px; }
+  .bar > div { height:100%; background:var(--run); }
+  .bar .idle { background:#d4a72c; }
+  .scores { font-family:ui-monospace,monospace; font-size:12px; word-break:break-all; max-width:340px; }
+  .hint { font-size:12px; color:#57606a; margin-top:8px; line-height:1.6; }
+  #msg { font-size:13px; margin-top:8px; min-height:18px; }
+  .err { color:var(--bad); } .ok { color:var(--ok); }
+</style>
+</head>
+<body>
+<h1>线扫灰度行缺陷推理台（两层卷积 · 核宽3 · 补零保宽）</h1>
+<div class="grid">
+  <div>
+    <div class="card">
+      <h2>提交灰度行（提交后暂停在 READY，独占工作区）</h2>
+      <label>灰度值（逗号或空格分隔；可只填宽度后随机生成）</label>
+      <textarea id="row" placeholder="12, 45, 8, 33, 0, 27"></textarea>
+      <div class="row">
+        <input type="text" id="width" placeholder="随机宽度" style="width:110px">
+        <button type="button" onclick="genRandom()">随机灰度行</button>
+      </div>
+      <div class="row">
+        <button class="primary" onclick="submitJob()">提交（拿区后暂停）</button>
+        <button type="button" onclick="clearHistory()">清理已结束单</button>
+      </div>
+      <div id="msg"></div>
+      <p class="hint">
+        工作区总上限 <b>{{ limit }}</b> 字节，单照最大宽度 <b>{{ max_width }}</b>
+        （需 3 段 float64：输入/中间/输出）。<br>
+        单独放不下 → 直接退回；暂时放不下 → 排队，其他单释放后自动安置。
+      </p>
+    </div>
+    <div class="card" style="margin-top:16px">
+      <h2>工作区占用</h2>
+      <div class="bar"><div id="bar" style="width:0%"></div></div>
+      <div class="kv" id="ws"></div>
+      <p class="hint">占用含各单的闲置区（拿到的区段比行宽更宽的部分）。</p>
+    </div>
+  </div>
+  <div class="card">
+    <h2>单据列表（每 2 秒自动刷新）</h2>
+    <table>
+      <thead><tr>
+        <th>单号</th><th>状态</th><th>原宽 n</th><th>实算宽 W</th>
+        <th>需求/独占/闲置 (字节)</th><th>分配次数</th><th>原宽各列分数</th><th></th>
+      </tr></thead>
+      <tbody id="jobs"></tbody>
+    </table>
+  </div>
+</div>
+<script>
+const $ = (id) => document.getElementById(id);
+function genRandom() {
+  const w = parseInt($("width").value, 10) || 16;
+  $("row").value = Array.from({length: w}, () => Math.floor(Math.random() * 100)).join(", ");
+}
+function setMsg(text, ok) { const m = $("msg"); m.textContent = text; m.className = ok ? "ok" : "err"; }
+
+async function submitJob() {
+  const row = $("row").value.trim();
+  if (!row) { setMsg("请先填写灰度行", false); return; }
+  const resp = await fetch("/api/jobs", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({row})
+  });
+  const data = await resp.json();
+  setMsg(resp.ok ? `已提交 ${data.id}：${data.state}` : "提交失败：" + data.error, resp.ok);
+  if (resp.ok) { $("row").value = ""; refresh(); }
+}
+async function resume(id) {
+  setMsg(`继续 ${id} …`, true);
+  const resp = await fetch(`/api/jobs/${id}/resume`, {method: "POST"});
+  const data = await resp.json();
+  setMsg(resp.ok ? `${id} 完成，工作区已释放` : "继续失败：" + data.error, resp.ok);
+  refresh();
+}
+async function clearHistory() { await fetch("/api/clear", {method:"POST"}); refresh(); }
+
+function fmtScores(s) {
+  if (!s) return "—";
+  const t = s.map(v => v.toFixed(4)).join(", ");
+  return t.length > 90 ? t.slice(0, 90) + " …" : t;
+}
+function render(data) {
+  const used = data.used_bytes, total = data.total_bytes;
+  $("bar").style.width = (100 * used / total).toFixed(1) + "%";
+  $("ws").innerHTML = [
+    ["总上限", total + " B"], ["已占用", used + " B"], ["空闲", data.free_bytes + " B"],
+    ["空闲区段", data.free_regions_elements.map(r => (r[1]-r[0])+"元素").join(", ") || "—"],
+    ["累计分配次数", data.total_allocations],
+  ].map(([k,v]) => `<b>${k}</b><span>${v}</span>`).join("");
+  $("jobs").innerHTML = data.jobs.map(j => `
+    <tr>
+      <td>${j.id}</td>
+      <td><span class="pill s-${j.state}">${j.state}</span></td>
+      <td>${j.width}</td>
+      <td>${j.compute_width ?? "—"}</td>
+      <td>${j.required_bytes} / ${j.held_bytes} / ${j.idle_bytes}</td>
+      <td>${j.allocations}</td>
+      <td class="scores">${fmtScores(j.scores)}</td>
+      <td>${(j.state==="ready"||j.state==="queued") ? `<button onclick="resume('${j.id}')">继续</button>` : ""}</td>
+    </tr>`).join("") || `<tr><td colspan="8" style="color:#57606a">暂无单据</td></tr>`;
+}
+async function refresh() {
+  try { render(await (await fetch("/api/status")).json()); } catch (e) { /* 刷新失败静默 */ }
+}
+refresh(); setInterval(refresh, 2000);
+</script>
+</body>
+</html>

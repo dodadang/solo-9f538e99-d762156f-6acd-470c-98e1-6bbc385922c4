@@ -1,0 +1,11 @@
+services:
+  inference:
+    build: .
+    image: line-scan-inference:latest
+    container_name: line-scan-inference
+    ports:
+      - "5000:5000"
+    environment:
+      # 工作区总字节上限：1200B = 150 个 float64，单行最大宽度 50
+      WS_TOTAL_BYTES: "1200"
+    restart: unless-stopped
